@@ -4,9 +4,9 @@ import { AppointmentBookingForm } from "@/components/appointments/appointment-bo
 import { PageHeader } from "@/components/ui/page-header";
 
 export const metadata: Metadata = {
-  title: "Appointment Booking Preview",
+  title: "Appointment Booking",
   description:
-    "Preview the 3-step appointment booking experience at MediCore Demo Hospital. Frontend only — no backend booking or payment occurs.",
+    "Book an outpatient appointment or preventive health package at MediCore Demo Hospital with live slot availability backed by Cloudflare D1.",
 };
 
 export default function AppointmentsPage() {
@@ -16,8 +16,8 @@ export default function AppointmentsPage() {
         breadcrumb="Appointment Booking"
         eyebrow="Schedule a Visit"
         title="Plan your outpatient appointment"
-        description="Explore our guided 3-step booking flow with illustrative fee previews and sample time slots. This milestone is frontend-only and does not submit real requests or collect payments."
-        badgeText="Frontend Preview Only"
+        description="Book with live slot availability and server-computed illustrative fees stored in Cloudflare D1. Use fictional details only — no online payment is collected."
+        badgeText="Demo Booking"
       />
       <Suspense
         fallback={

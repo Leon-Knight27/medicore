@@ -1,0 +1,96 @@
+diff --git a/apps/web/app/api/appointments/route.ts b/apps/web/app/api/appointments/route.ts
+new file mode 100644
+index 0000000..3dd4ef6
+--- /dev/null
++++ b/apps/web/app/api/appointments/route.ts
+@@ -0,0 +1,25 @@
++import { env } from "cloudflare:workers";
++
++export async function POST(req: Request) {
++  const b = await req.json().catch(() => null);
++  if (!b?.doctorId || !b.date || !b.slot || !b.name || !b.phone) {
++    return Response.json({ error: "Missing details" }, { status: 400 });
++  }
++  const db = env.DB;
++  const id = crypto.randomUUID();
++  try {
++    await db
++      .prepare(
++        "INSERT INTO appointments (id, doctor_id, date, slot, patient_name, patient_phone) VALUES (?, ?, ?, ?, ?, ?)"
++      )
++      .bind(id, b.doctorId, b.date, b.slot, b.name, b.phone)
++      .run();
++  } catch (e) {
++    const taken = String(e).includes("UNIQUE");
++    return Response.json(
++      { error: taken ? "That slot is already booked." : "Could not save the booking." },
++      { status: taken ? 409 : 500 }
++    );
++  }
++  return Response.json({ id });
++}
+diff --git a/apps/web/cloudflare-workers.d.ts b/apps/web/cloudflare-workers.d.ts
+new file mode 100644
+index 0000000..e7ea0a9
+--- /dev/null
++++ b/apps/web/cloudflare-workers.d.ts
+@@ -0,0 +1,7 @@
++declare module "cloudflare:workers" {
++  export const env: {
++    DB: {
++      prepare(sql: string): { bind(...values: unknown[]): { run(): Promise<unknown> } };
++    };
++  };
++}
+diff --git a/apps/web/cloudflare.config.ts b/apps/web/cloudflare.config.ts
+index 423fc87..5cebbf9 100644
+--- a/apps/web/cloudflare.config.ts
++++ b/apps/web/cloudflare.config.ts
+@@ -13,6 +13,7 @@ export default defineConfig({
+     env: {
+       ASSETS: bindings.assets(),
+       IMAGES: bindings.images(),
++      DB: bindings.d1({ name: "medicore-db", id: "9d0c288f-b337-44a2-aedc-5714384bfcc2" }),
+     },
+   }),
+ });
+diff --git a/apps/web/components/appointments/appointment-booking-form.tsx b/apps/web/components/appointments/appointment-booking-form.tsx
+index b12e757..539c742 100644
+--- a/apps/web/components/appointments/appointment-booking-form.tsx
++++ b/apps/web/components/appointments/appointment-booking-form.tsx
+@@ -193,9 +193,27 @@ export function AppointmentBookingForm() {
+     return Object.keys(nextErrors).length === 0;
+   };
+ 
+-  const handleSubmit = (event: React.FormEvent) => {
++  const handleSubmit = async (event: React.FormEvent) => {
+     event.preventDefault();
+     if (!validateStep3()) return;
++    if (form.visitType !== "package") {
++      const res = await fetch("/api/appointments", {
++        method: "POST",
++        headers: { "Content-Type": "application/json" },
++        body: JSON.stringify({
++          doctorId: form.doctorId,
++          date: form.preferredDate,
++          slot: form.preferredSlot,
++          name: form.patientName.trim(),
++          phone: form.patientPhone.trim(),
++        }),
++      }).catch(() => null);
++      if (!res?.ok) {
++        const data = await res?.json().catch(() => null);
++        alert(data?.error ?? "Could not book. Please try again.");
++        return;
++      }
++    }
+     setDemoRef(generateDemoReference());
+   };
+ 
+diff --git a/apps/web/schema.sql b/apps/web/schema.sql
+new file mode 100644
+index 0000000..2029469
+--- /dev/null
++++ b/apps/web/schema.sql
+@@ -0,0 +1 @@
++CREATE TABLE appointments (id TEXT PRIMARY KEY, doctor_id TEXT NOT NULL, date TEXT NOT NULL, slot TEXT NOT NULL, patient_name TEXT NOT NULL, patient_phone TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE (doctor_id, date, slot));

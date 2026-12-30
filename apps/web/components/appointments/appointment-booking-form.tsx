@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import {
@@ -11,6 +11,7 @@ import {
   ClipboardCheck,
   Clock,
   Info,
+  Loader2,
   RotateCcw,
   ShieldAlert,
   Stethoscope,
@@ -23,7 +24,6 @@ import {
   cn,
   formatCurrency,
   formatDisplayDate,
-  generateDemoReference,
   getTodayIsoDate,
   getTomorrowIsoDate,
 } from "@/lib/format";
@@ -51,6 +51,26 @@ interface BookingFormState {
   patientAge: string;
   notes: string;
   acknowledgedDemo: boolean;
+}
+
+const PACKAGE_SLOTS = [
+  "07:30 AM",
+  "08:00 AM",
+  "08:30 AM",
+  "09:00 AM",
+  "09:30 AM",
+  "10:00 AM",
+];
+
+interface ConfirmedBooking {
+  id: string;
+  referenceCode: string;
+  visitType: VisitType;
+  doctorId: string | null;
+  date: string;
+  slot: string;
+  feePaise: number;
+  status: string;
 }
 
 const STEPS = [
@@ -95,7 +115,7 @@ export function AppointmentBookingForm() {
     packageId: matchedPackage?.id ?? HEALTH_PACKAGES[1].id,
     doctorId: startingDoctor.id,
     preferredDate: getTomorrowIsoDate(),
-    preferredSlot: startingDoctor.slots[0],
+    preferredSlot: matchedPackage ? PACKAGE_SLOTS[0] : startingDoctor.slots[0],
     patientName: "",
     patientEmail: "",
     patientPhone: "",
@@ -105,7 +125,11 @@ export function AppointmentBookingForm() {
   });
 
   const [errors, setErrors] = useState<Record<string, string>>({});
-  const [demoRef, setDemoRef] = useState<string | null>(null);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [bookedSlots, setBookedSlots] = useState<string[]>([]);
+  const [loadingSlots, setLoadingSlots] = useState(false);
+  const [confirmed, setConfirmed] = useState<ConfirmedBooking | null>(null);
 
   const selectedDept = useMemo(
     () => DEPARTMENTS.find((d) => d.id === form.departmentId) ?? DEPARTMENTS[0],
@@ -145,6 +169,58 @@ export function AppointmentBookingForm() {
     if (form.visitType === "follow-up") return selectedDoctor.followUpFee;
     return selectedService.price;
   }, [form.visitType, selectedPackage, selectedDoctor, selectedService]);
+
+  const availableSlotOptions = useMemo(
+    () => (form.visitType === "package" ? PACKAGE_SLOTS : selectedDoctor.slots),
+    [form.visitType, selectedDoctor.slots]
+  );
+
+  const loadBookedSlots = useCallback(async (doctorId: string, date: string) => {
+    if (!doctorId || !date) return;
+    setLoadingSlots(true);
+    try {
+      const params = new URLSearchParams({ doctorId, date });
+      const res = await fetch(`/api/appointments?${params.toString()}`, {
+        cache: "no-store",
+      });
+      if (!res.ok) {
+        setBookedSlots([]);
+        return;
+      }
+      const data = (await res.json()) as { bookedSlots?: string[] };
+      const taken = Array.isArray(data.bookedSlots) ? data.bookedSlots : [];
+      setBookedSlots(taken);
+    } catch {
+      setBookedSlots([]);
+    } finally {
+      setLoadingSlots(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (form.visitType === "package") return;
+    let active = true;
+    const params = new URLSearchParams({
+      doctorId: selectedDoctor.id,
+      date: form.preferredDate,
+    });
+    fetch(`/api/appointments?${params.toString()}`, { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : { bookedSlots: [] }))
+      .then((data: { bookedSlots?: string[] }) => {
+        if (!active) return;
+        setBookedSlots(Array.isArray(data.bookedSlots) ? data.bookedSlots : []);
+      })
+      .catch(() => {
+        if (!active) return;
+        setBookedSlots([]);
+      })
+      .finally(() => {
+        if (active) setLoadingSlots(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [form.visitType, selectedDoctor.id, form.preferredDate]);
 
   const handleDepartmentChange = (departmentId: DepartmentId) => {
     const nextDoctor =
@@ -187,20 +263,83 @@ export function AppointmentBookingForm() {
     }
     if (!form.acknowledgedDemo) {
       nextErrors.acknowledgedDemo =
-        "Please acknowledge that this is a frontend-only preview with no real booking or payment.";
+        "Please acknowledge that no real patient data should be used and no online payment is collected.";
     }
     setErrors(nextErrors);
     return Object.keys(nextErrors).length === 0;
   };
 
-  const handleSubmit = (event: React.FormEvent) => {
+  const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
+    setSubmitError(null);
     if (!validateStep3()) return;
-    setDemoRef(generateDemoReference());
+
+    if (
+      form.visitType !== "package" &&
+      bookedSlots.includes(form.preferredSlot)
+    ) {
+      setSubmitError(
+        "That slot is already booked. Please go back and select another time."
+      );
+      setStep(2);
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const res = await fetch("/api/appointments", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          visitType: form.visitType,
+          departmentId:
+            form.visitType === "package" ? undefined : form.departmentId,
+          serviceId:
+            form.visitType === "in-person" ? form.serviceId : undefined,
+          packageId:
+            form.visitType === "package" ? form.packageId : undefined,
+          doctorId: form.visitType === "package" ? undefined : form.doctorId,
+          date: form.preferredDate,
+          slot: form.preferredSlot,
+          patientName: form.patientName.trim(),
+          patientEmail: form.patientEmail.trim(),
+          patientPhone: form.patientPhone.trim(),
+          patientAge: Number(form.patientAge),
+          notes: form.notes.trim(),
+        }),
+      });
+
+      const data = (await res.json().catch(() => null)) as
+        | (ConfirmedBooking & { error?: string })
+        | null;
+
+      if (!res.ok) {
+        if (res.status === 409 && form.visitType !== "package") {
+          await loadBookedSlots(selectedDoctor.id, form.preferredDate);
+          setStep(2);
+        }
+        setSubmitError(
+          data?.error ?? "Could not save the appointment. Please try again."
+        );
+        return;
+      }
+
+      if (!data?.referenceCode) {
+        setSubmitError("Unexpected server response. Please try again.");
+        return;
+      }
+
+      setConfirmed(data);
+    } catch {
+      setSubmitError("Network error while saving booking. Please try again.");
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const handleReset = () => {
-    setDemoRef(null);
+    setConfirmed(null);
+    setSubmitError(null);
     setStep(1);
     setErrors({});
     setForm((prev) => ({
@@ -212,9 +351,12 @@ export function AppointmentBookingForm() {
       notes: "",
       acknowledgedDemo: false,
     }));
+    if (form.visitType !== "package") {
+      void loadBookedSlots(selectedDoctor.id, form.preferredDate);
+    }
   };
 
-  if (demoRef) {
+  if (confirmed) {
     return (
       <div className="mx-auto max-w-3xl px-4 py-12 sm:px-6 lg:px-8 lg:py-16">
         <div className="overflow-hidden rounded-3xl border border-teal-200 bg-white shadow-[0_24px_60px_-24px_rgba(12,35,64,0.18)]">
@@ -224,18 +366,17 @@ export function AppointmentBookingForm() {
                 <ClipboardCheck className="h-6 w-6" aria-hidden="true" />
               </span>
               <div>
-                <Badge variant="white" className="bg-amber-400/20 border-amber-300/40 text-amber-100">
-                  Demo Preview Only · Not Sent
+                <Badge variant="white" className="bg-teal-400/20 border-teal-300/40 text-teal-100">
+                  Saved · Status: {confirmed.status.toUpperCase()}
                 </Badge>
                 <h2 className="mt-1.5 font-display text-2xl font-bold">
-                  Appointment Summary Prepared
+                  Appointment Request Saved
                 </h2>
               </div>
             </div>
             <p className="mt-4 text-sm leading-relaxed text-slate-200">
-              No appointment has been scheduled on a server, and no payment has
-              been initiated or charged. Below is a client-side preview of how
-              your request summary looks.
+              Your demo booking request has been saved to Cloudflare D1 with a
+              server-computed fee estimate. No online payment has been collected.
             </p>
           </div>
 
@@ -243,18 +384,18 @@ export function AppointmentBookingForm() {
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-slate-50 px-5 py-4">
               <div>
                 <p className="text-xs font-medium uppercase tracking-wider text-slate-500">
-                  Sample Preview ID (Not Confirmed)
+                  Reference Code
                 </p>
                 <p className="mt-0.5 font-mono text-lg font-bold text-navy-900">
-                  {demoRef}
+                  {confirmed.referenceCode}
                 </p>
               </div>
               <div className="text-left sm:text-right">
                 <p className="text-xs font-medium text-slate-500">
-                  Illustrative Estimate
+                  Server-Verified Fee Estimate
                 </p>
                 <p className="font-display text-xl font-bold text-teal-700 tabular-nums">
-                  {formatCurrency(estimatedFee)}
+                  {formatCurrency(Math.round(confirmed.feePaise / 100))}
                 </p>
               </div>
             </div>
@@ -265,9 +406,9 @@ export function AppointmentBookingForm() {
                   Care Type
                 </dt>
                 <dd className="mt-1 font-semibold text-navy-900">
-                  {form.visitType === "package"
+                  {confirmed.visitType === "package"
                     ? selectedPackage.name
-                    : form.visitType === "follow-up"
+                    : confirmed.visitType === "follow-up"
                       ? `Follow-Up · ${selectedDoctor.departmentName}`
                       : selectedService.name}
                 </dd>
@@ -277,17 +418,17 @@ export function AppointmentBookingForm() {
                   Fictional Clinician
                 </dt>
                 <dd className="mt-1 font-semibold text-navy-900">
-                  {form.visitType === "package"
-                    ? "Preventive Health Team (Demo)"
+                  {confirmed.visitType === "package"
+                    ? "Preventive Health Team (No Doctor Slot)"
                     : selectedDoctor.name}
                 </dd>
               </div>
               <div className="rounded-xl border border-slate-100 bg-surface-subtle p-4">
                 <dt className="text-xs font-semibold text-slate-500">
-                  Preferred Date & Slot
+                  Date & Slot
                 </dt>
                 <dd className="mt-1 font-semibold text-navy-900 tabular-nums">
-                  {formatDisplayDate(form.preferredDate)} · {form.preferredSlot}
+                  {formatDisplayDate(confirmed.date)} · {confirmed.slot}
                 </dd>
               </div>
               <div className="rounded-xl border border-slate-100 bg-surface-subtle p-4">
@@ -302,9 +443,9 @@ export function AppointmentBookingForm() {
             </dl>
 
             <DemoNotice
-              tone="caution"
-              title="Backend Integration Pending"
-              description="Once the NestJS backend, PostgreSQL database, and Razorpay webhook flow are connected, appointments will be validated server-side with authoritative pricing and real confirmation statuses."
+              tone="info"
+              title="No Online Payment Collected"
+              description="Online Razorpay payment verification and authenticated patient portal views will be added in a future milestone. Do not use real patient data during demo testing."
               className="mt-6"
             />
 
@@ -315,7 +456,7 @@ export function AppointmentBookingForm() {
                 className="inline-flex items-center justify-center gap-2 rounded-full bg-navy-900 px-6 py-3 text-sm font-semibold text-white hover:bg-teal-700 transition-colors"
               >
                 <RotateCcw className="h-4 w-4" aria-hidden="true" />
-                Start Another Preview
+                Book Another Demo Slot
               </button>
               <Link
                 href="/"
@@ -334,8 +475,8 @@ export function AppointmentBookingForm() {
     <div className="mx-auto max-w-7xl px-4 py-10 sm:px-6 lg:px-8 lg:py-14">
       <DemoNotice
         tone="caution"
-        title="Frontend Appointment Preview — Not Connected to a Backend"
-        description="This interactive planner lets you preview the MediCore booking experience. Do not enter real patient information. No booking is saved to a database, and no payment is requested or processed."
+        title="Demo Database Connected — Do Not Enter Real Patient Data"
+        description="Bookings are saved to Cloudflare D1 for MediCore Demo Hospital with server-computed fees and double-booking protection. No online payment is collected in this milestone."
         className="mb-8"
       />
 
@@ -436,7 +577,14 @@ export function AppointmentBookingForm() {
                         key={option.id}
                         type="button"
                         onClick={() =>
-                          setForm((prev) => ({ ...prev, visitType: option.id }))
+                          setForm((prev) => ({
+                            ...prev,
+                            visitType: option.id,
+                            preferredSlot:
+                              option.id === "package"
+                                ? PACKAGE_SLOTS[0]
+                                : selectedDoctor.slots[0],
+                          }))
                         }
                         className={cn(
                           "rounded-2xl border p-4 text-left transition-all",
@@ -654,33 +802,64 @@ export function AppointmentBookingForm() {
               </div>
 
               <div>
-                <p className="text-sm font-semibold text-navy-900">
-                  Preferred Time Slot (Sample)
-                </p>
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-sm font-semibold text-navy-900">
+                    {form.visitType === "package"
+                      ? "Preferred Morning Check-In Slot"
+                      : "Preferred Time Slot"}
+                  </p>
+                  {loadingSlots && (
+                    <span className="inline-flex items-center gap-1.5 text-xs text-slate-500">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      Checking availability...
+                    </span>
+                  )}
+                </div>
                 <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-3">
-                  {selectedDoctor.slots.map((slot) => {
-                    const active = form.preferredSlot === slot;
+                  {availableSlotOptions.map((slot) => {
+                    const isBooked =
+                      form.visitType !== "package" && bookedSlots.includes(slot);
+                    const active = form.preferredSlot === slot && !isBooked;
                     return (
                       <button
                         key={slot}
                         type="button"
+                        disabled={isBooked}
                         onClick={() =>
                           setForm((prev) => ({ ...prev, preferredSlot: slot }))
                         }
                         className={cn(
-                          "inline-flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2.5 text-sm font-semibold tabular-nums transition-all",
-                          active
-                            ? "border-navy-900 bg-navy-900 text-white shadow-xs"
-                            : "border-slate-200 bg-white text-slate-700 hover:border-teal-400 hover:text-teal-700"
+                          "inline-flex flex-col items-center justify-center rounded-xl border px-3 py-2.5 text-sm font-semibold tabular-nums transition-all",
+                          isBooked
+                            ? "border-slate-200 bg-slate-100 text-slate-400 line-through cursor-not-allowed"
+                            : active
+                              ? "border-navy-900 bg-navy-900 text-white shadow-xs"
+                              : "border-slate-200 bg-white text-slate-700 hover:border-teal-400 hover:text-teal-700"
                         )}
                       >
-                        <Clock className="h-3.5 w-3.5" aria-hidden="true" />
-                        {slot}
+                        <span className="inline-flex items-center gap-1.5">
+                          <Clock className="h-3.5 w-3.5" aria-hidden="true" />
+                          {slot}
+                        </span>
+                        {isBooked && (
+                          <span className="mt-0.5 text-[10px] font-medium no-underline">
+                            Booked
+                          </span>
+                        )}
                       </button>
                     );
                   })}
                 </div>
               </div>
+
+              {submitError && (
+                <p
+                  role="alert"
+                  className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-medium text-rose-700"
+                >
+                  {submitError}
+                </p>
+              )}
 
               <div className="flex items-center justify-between border-t border-slate-100 pt-6">
                 <button
@@ -693,8 +872,15 @@ export function AppointmentBookingForm() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setStep(3)}
-                  className="inline-flex items-center gap-2 rounded-full bg-navy-900 px-6 py-3 text-sm font-semibold text-white hover:bg-teal-700 transition-colors"
+                  disabled={
+                    form.visitType !== "package" &&
+                    bookedSlots.includes(form.preferredSlot)
+                  }
+                  onClick={() => {
+                    setSubmitError(null);
+                    setStep(3);
+                  }}
+                  className="inline-flex items-center gap-2 rounded-full bg-navy-900 px-6 py-3 text-sm font-semibold text-white hover:bg-teal-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   Continue to Details
                   <ArrowRight className="h-4 w-4" aria-hidden="true" />
@@ -846,10 +1032,9 @@ export function AppointmentBookingForm() {
                   className="mt-0.5 h-4 w-4 rounded border-amber-400 text-teal-600 focus:ring-teal-500"
                 />
                 <span>
-                  I understand this is a{" "}
-                  <strong>frontend-only demo preview</strong>. Submitting this
-                  form does not book a real appointment, contact a hospital
-                  backend, or collect any payment.
+                  I confirm I am using <strong>fictional test details</strong>{" "}
+                  and understand this demo booking is saved to Cloudflare D1 with
+                  no online payment collected.
                 </span>
               </label>
               {errors.acknowledgedDemo && (
@@ -857,22 +1042,41 @@ export function AppointmentBookingForm() {
                   {errors.acknowledgedDemo}
                 </p>
               )}
+              {submitError && (
+                <p
+                  role="alert"
+                  className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-medium text-rose-700"
+                >
+                  {submitError}
+                </p>
+              )}
 
               <div className="flex flex-col-reverse gap-3 border-t border-slate-100 pt-6 sm:flex-row sm:items-center sm:justify-between">
                 <button
                   type="button"
                   onClick={() => setStep(2)}
-                  className="inline-flex items-center justify-center gap-2 rounded-full border border-slate-200 px-5 py-2.5 text-sm font-semibold text-navy-900 hover:bg-slate-50"
+                  disabled={submitting}
+                  className="inline-flex items-center justify-center gap-2 rounded-full border border-slate-200 px-5 py-2.5 text-sm font-semibold text-navy-900 hover:bg-slate-50 disabled:opacity-50"
                 >
                   <ArrowLeft className="h-4 w-4" aria-hidden="true" />
                   Back
                 </button>
                 <button
                   type="submit"
-                  className="inline-flex items-center justify-center gap-2 rounded-full bg-teal-600 px-7 py-3 text-sm font-semibold text-white shadow-sm hover:bg-navy-900 transition-colors"
+                  disabled={submitting}
+                  className="inline-flex items-center justify-center gap-2 rounded-full bg-teal-600 px-7 py-3 text-sm font-semibold text-white shadow-sm hover:bg-navy-900 transition-colors disabled:opacity-60"
                 >
-                  <ClipboardCheck className="h-4.5 w-4.5" aria-hidden="true" />
-                  Preview Appointment Summary
+                  {submitting ? (
+                    <>
+                      <Loader2 className="h-4.5 w-4.5 animate-spin" aria-hidden="true" />
+                      Saving Booking...
+                    </>
+                  ) : (
+                    <>
+                      <ClipboardCheck className="h-4.5 w-4.5" aria-hidden="true" />
+                      Save Appointment Request
+                    </>
+                  )}
                 </button>
               </div>
             </div>

@@ -13,6 +13,7 @@ export default defineConfig({
     env: {
       ASSETS: bindings.assets(),
       IMAGES: bindings.images(),
+      DB: bindings.d1({ name: "medicore-db", id: "9d0c288f-b337-44a2-aedc-5714384bfcc2" }),
     },
   }),
 });
